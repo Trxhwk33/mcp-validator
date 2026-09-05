@@ -1,0 +1,38 @@
+[project]
+name = "mcp-validator"
+version = "0.1.0"
+description = "Deterministic, read-only validator for MCP servers: handshake, tool schemas, descriptions, auth discovery, TLS, secrets in responses. Never calls a tool."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "Second Stone" }]
+keywords = ["mcp", "model-context-protocol", "validator", "json-schema", "agents"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = ["httpx>=0.27", "jsonschema>=4.23", "cryptography>=43", "pydantic>=2.9"]
+
+[project.urls]
+Homepage = "https://trxhwk33.github.io/validator/"
+Source = "https://github.com/Trxhwk33/mcp-validator"
+
+[project.scripts]
+mcp-validator = "mcp_validator.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mcp_validator"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
