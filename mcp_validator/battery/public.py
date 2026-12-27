@@ -10,11 +10,11 @@ from __future__ import annotations
 import re
 import socket
 import ssl
-import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import jsonschema
 from jsonschema import validators
@@ -22,13 +22,28 @@ from jsonschema import validators
 from ..guard import AuditLog, Guard, Mode
 from ..patterns import find_internal_leaks, find_secrets
 from ..pricebook import remediation_offer_for
-from ..transport import McpError, McpHttpClient, TransportError
-from .findings import Finding, Severity, sort_findings
+from ..restricted import check_target_audited
+from ..transport import KNOWN_VERSIONS, McpError, McpHttpClient, TransportError, UnknownVersions, as_dict
+from .findings import Finding, Severity, one_line, short, sort_findings
 
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SLOW_MS = 5000.0
 CERT_EXPIRY_WARN_DAYS = 14
+MAX_PAGES = 50
+
+
+def annotations_of(tool: dict[str, Any]) -> dict[str, Any]:
+    return as_dict(tool.get("annotations"))
+
+
+def names_in(x: Any) -> list[str]:
+    """The names in a schema's `required`, which should be a list of strings and often is not."""
+    return [k for k in x if isinstance(k, str)] if isinstance(x, list) else []
+
+
+def _changes_things(tool: dict[str, Any]) -> bool:
+    a = annotations_of(tool)
+    return a.get("readOnlyHint") is False or bool(a.get("destructiveHint"))
 
 
 @dataclass
@@ -49,9 +64,14 @@ class ScanResult:
     audit_digest: str = ""
     audit_summary: dict[str, Any] = field(default_factory=dict)
     tls: dict[str, Any] = field(default_factory=dict)
+    tool_coverage: list[dict[str, Any]] = field(default_factory=list)   # paid audit: which tools were called, and why not
+    not_tested: list[str] = field(default_factory=list)                 # checks that did not apply or were not reached, with the reason
+    incomplete: str = ""                                                # why this run is not a finished scan or audit: never a pass
 
     @property
     def result(self) -> str:
+        if self.incomplete:
+            return "INCOMPLETE"
         return "FINDINGS" if any(f.severity is not Severity.INFO for f in self.findings) else "CLEAN_PASS"
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,35 +80,51 @@ class ScanResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "result": self.result,
+            "incomplete": self.incomplete,
             "transport": self.transport,
             "server_info": self.server_info,
             "protocol_version": self.protocol_version,
             "capabilities": self.capabilities,
-            "tools": [{k: t.get(k) for k in ("name", "description")} for t in self.tools],
+            "tools": [{k: t.get(k) for k in ("name", "title", "description", "annotations")} for t in self.tools],
             "resources_count": self.resources_count,
             "prompts_count": self.prompts_count,
             "checks_performed": self.checks_performed,
             "findings": [f.to_dict() for f in sort_findings(self.findings)],
             "observations": self.observations,
             "tls": self.tls,
+            "tool_coverage": self.tool_coverage,
+            "not_tested": self.not_tested,
             "audit_digest": self.audit_digest,
             "audit_summary": self.audit_summary,
         }
 
 
 class PublicBattery:
-    def __init__(self, url: str, *, audit_path, quote_base: str = "https://trxhwk33.github.io/quote/", timeout_s: float = 20.0, min_interval_s: float = 1.0, verify_tls: bool = True):
+    def __init__(self, url: str, *, audit_path, quote_base: str = "https://secondstone.dev/quote/", timeout_s: float = 20.0, min_interval_s: float = 1.0, verify_tls: bool = True, extra_headers: Mapping[str, str] | None = None):
         self.url = url
         self.quote_base = quote_base
         self.audit = AuditLog(audit_path)
-        self.guard = Guard(Mode.PUBLIC, audit=self.audit, target=url)
-        self.client = McpHttpClient(url, self.guard, timeout_s=timeout_s, verify_tls=verify_tls)
+        # refuse a regulated surface here, in the constructor, before a client or a rate limiter
+        # exists. A scan that discovers mid-run that it is talking to a patient portal has already
+        # talked to a patient portal.
+        check_target_audited(url, audit=self.audit)
+        self.guard = self._make_guard(url)
+        self.timeout_s, self.verify_tls = timeout_s, verify_tls
+        self.credentials = tuple(extra_headers or ())   # header names only; the values stay inside the HTTP client
+        self.client = McpHttpClient(url, self.guard, timeout_s=timeout_s, verify_tls=verify_tls, extra_headers=extra_headers)
         self.client.rate.min_interval = min_interval_s
-        self.res = ScanResult(target=url, started_at=datetime.now(timezone.utc).isoformat())
+        self.res = ScanResult(target=url, started_at=datetime.now(UTC).isoformat())
+
+    def _make_guard(self, url: str) -> Guard:
+        return Guard(Mode.PUBLIC, audit=self.audit, target=url)
+
+    def check_deep(self) -> None:
+        """Nothing here: a public scan has no deeper tests. The paid audit replaces this method."""
 
     # ---------- helpers ----------
 
     def _add(self, id: str, sev: Severity, title: str, evidence: str, check: str, detail: str = "", repro: str = "", **data: Any) -> None:
+        id, title, evidence, detail = (self.client.clean(one_line(x)) for x in (id, title, evidence, detail))
         f = Finding(id=id, severity=sev, title=title, evidence=evidence, check=check, detail=detail, reproduction=repro, data=data)
         self.res.findings.append(f)
 
@@ -99,7 +135,7 @@ class PublicBattery:
             if offer:
                 f.remediation_sku = offer.sku
                 f.remediation_price_usd = offer.price_usd
-                f.quote_link = f"{self.quote_base}?target={urlsplit(self.url).netloc}&finding={f.id}&sku={offer.sku}"
+                f.quote_link = f"{self.quote_base}?target={urlsplit(self.url).netloc}&finding={quote(f.id)}&sku={offer.sku}"
 
     def _check(self, name: str) -> None:
         if name not in self.res.checks_performed:
@@ -116,7 +152,12 @@ class PublicBattery:
             return
         host = parts.hostname or ""
         port = parts.port or 443
-        ctx = ssl.create_default_context()
+        try:
+            import certifi  # same trust store httpx uses, so the TLS check and the transport agree (no false HIGHs on Windows)
+
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:  # pragma: no cover
+            ctx = ssl.create_default_context()
         try:
             with socket.create_connection((host, port), timeout=10) as sock, ctx.wrap_socket(sock, server_hostname=host) as s:
                 cert = s.getpeercert()
@@ -125,8 +166,8 @@ class PublicBattery:
                                 "not_after": cert.get("notAfter")}
                 na = cert.get("notAfter")
                 if na:
-                    exp = datetime.strptime(na, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-                    days = (exp - datetime.now(timezone.utc)).days
+                    exp = datetime.strptime(na, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
+                    days = (exp - datetime.now(UTC)).days
                     self.res.tls["days_to_expiry"] = days
                     if days < 0:
                         self._add("TLS-01", Severity.HIGH, "TLS certificate is expired", f"notAfter={na}", "tls_metadata")
@@ -135,19 +176,23 @@ class PublicBattery:
                 if s.version() in ("TLSv1", "TLSv1.1"):
                     self._add("TLS-04", Severity.MEDIUM, "Legacy TLS version negotiated", f"version={s.version()}", "tls_metadata")
         except ssl.SSLCertVerificationError as e:
-            self._add("TLS-01", Severity.HIGH, "TLS certificate failed verification", str(e.verify_message if hasattr(e, 'verify_message') else e)[:120], "tls_metadata")
+            self._add("TLS-01", Severity.HIGH, "TLS certificate failed verification", short(getattr(e, "verify_message", e), 120), "tls_metadata",
+                      "Verified against the Mozilla CA bundle (certifi). Self-signed, expired, or wrong-host certificates fail here; a private CA would too.")
         except (OSError, ssl.SSLError) as e:
             self._add("TLS-05", Severity.LOW, "TLS handshake could not be completed for inspection", type(e).__name__, "tls_metadata")
 
     def check_handshake(self) -> bool:
-        self._check("handshake_version")
-        t0 = time.perf_counter()
+        """Open the conversation. False when we did not get in, and then nothing behind the door was checked."""
         try:
-            init = self.client.initialize()
+            self.client.connect()
+        except UnknownVersions as e:
+            self.res.transport = "streamable-http"
+            self.res.incomplete = f"the server speaks only MCP versions this program does not know yet ({short(e, 80)})"
+            return False
         except TransportError as e:
             msg = str(e)
             if "auth required" in msg:
-                self.res.transport = "streamable-http (auth required)"
+                self._login_needed()
                 self._check("auth_discovery")
                 obs = self.client.observations[-1]
                 www = obs.headers.get("www-authenticate")
@@ -158,59 +203,89 @@ class PublicBattery:
                 else:
                     self.res.observations.append({"www_authenticate": www})
                     if "resource_metadata" not in www:
-                        self._add("AUTH-02", Severity.LOW, "WWW-Authenticate lacks resource_metadata", www[:120], "auth",
+                        self._add("AUTH-02", Severity.LOW, "WWW-Authenticate lacks resource_metadata", short(www, 120), "auth",
                                   "Per the MCP authorization spec, the challenge should point clients to the protected-resource metadata URL.")
                 return False
             self.res.transport = "unreachable"
-            self._add("TR-01", Severity.HIGH, "MCP endpoint did not answer initialize", msg[:160], "transport",
+            self._add("TR-01", Severity.HIGH, "MCP endpoint did not answer initialize", short(msg, 160), "transport",
                       "Either the URL is not an MCP Streamable-HTTP endpoint, the server uses the legacy SSE transport, or it is down.",
                       f'curl -s -X POST {self.url} -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d \'{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"curl","version":"0"}}}}}}\'')
             return False
         except McpError as e:
             self.res.transport = "streamable-http"
-            self._add("HS-01", Severity.HIGH, "initialize returned a JSON-RPC error", f"code={e.code} message={e.message[:100]}", "handshake_version")
+            self._check("handshake_version")
+            self._add("HS-01", Severity.HIGH, f"{self.client.observations[-1].method} returned a JSON-RPC error", f"code={e.code} message={short(e.message, 100)}", "handshake_version")
             return False
-        latency = (time.perf_counter() - t0) * 1000
+        self._check("handshake_version")
+        opening = "server/discover" if self.client.modern else "initialize"
+        latency = next(o.latency_ms for o in reversed(self.client.observations) if o.method == opening)
         self.res.transport = "streamable-http"
         self.res.server_info = self.client.server_info
         self.res.protocol_version = self.client.protocol_version
         self.res.capabilities = self.client.server_capabilities
         if not self.client.protocol_version:
             self._add("HS-02", Severity.MEDIUM, "initialize result has no protocolVersion", "field missing", "handshake_version")
-        elif self.client.protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+        elif self.client.protocol_version not in KNOWN_VERSIONS:
             self._add("HS-03", Severity.LOW, "Unrecognised protocolVersion", str(self.client.protocol_version), "handshake_version",
-                      f"Known versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}")
+                      f"Known versions: {', '.join(KNOWN_VERSIONS)}")
         si = self.client.server_info
         if not si.get("name") or not si.get("version"):
-            self._add("HS-04", Severity.LOW, "serverInfo missing name or version", f"serverInfo={si!r}"[:120], "handshake_version",
+            # required in the handshake, only recommended since 2026-07-28
+            self._add("HS-04", Severity.INFO if self.client.modern else Severity.LOW, "serverInfo missing name or version", short(f"serverInfo={si!r}", 120), "handshake_version",
                       "Clients and registries use serverInfo to identify and pin the server.")
         if latency > SLOW_MS:
-            self._add("PERF-01", Severity.LOW, "Slow initialize", f"{latency:.0f} ms", "rate_limits_timeouts")
-        if self.client.session_id is None:
+            self._add("PERF-01", Severity.LOW, f"Slow {opening}", f"{latency:.0f} ms", "rate_limits_timeouts")
+        if self.client.session_id is None and not self.client.modern:
             self.res.observations.append({"note": "no Mcp-Session-Id issued (stateless server)"})
         return True
 
+    def _login_needed(self) -> None:
+        self.res.transport = "streamable-http (auth required)"
+        self.res.incomplete = "the server asks for a login, so its tools were not checked"
+
+    def _list_all(self, method: str, key: str) -> list[Any]:
+        """Every page of a list: a server may send a long one in parts, each naming the next."""
+        items: list[Any] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        while True:
+            r = as_dict(self.client.request(method, {"cursor": cursor} if cursor else None))
+            items += r[key] if isinstance(r.get(key), list) else []
+            cursor = r.get("nextCursor")
+            if not cursor or not isinstance(cursor, str) or cursor in seen:
+                return items
+            if len(seen) >= MAX_PAGES:
+                self.res.observations.append({"note": f"{method}: stopped after {MAX_PAGES + 1} pages"})
+                return items
+            seen.add(cursor)
+
     def check_tools(self) -> None:
-        self._check("tools_list_schema")
-        self._check("description_behaviour")
-        self._check("docs_naming")
-        self._check("capability_consistency")
         caps = self.res.capabilities
+        failed: McpError | TransportError | None = None
+        tools: list[dict[str, Any]] = []
         try:
-            result = self.client.request("tools/list") or {}
+            tools = [as_dict(t) for t in self._list_all("tools/list", "tools")]
+        except TransportError as e:
+            if "auth required" in str(e):       # it greets everybody and asks for the login here
+                return self._login_needed()
+            failed = e
         except McpError as e:
+            failed = e
+        for name in ("tools_list_schema", "description_behaviour", "docs_naming", "capability_consistency"):
+            self._check(name)
+        if isinstance(failed, McpError):
+            e = failed
             if e.code == -32601 and "tools" not in caps:
                 self.res.observations.append({"note": "server declares no tools capability; tools/list unsupported"})
                 return
-            self._add("TL-01", Severity.HIGH, "tools/list failed", f"code={e.code} {e.message[:100]}", "tools_list_schema")
+            self._add("TL-01", Severity.HIGH, "tools/list failed", f"code={e.code} {short(e.message, 100)}", "tools_list_schema")
             return
-        except TransportError as e:
-            self._add("TL-01", Severity.HIGH, "tools/list failed", str(e)[:120], "tools_list_schema")
+        if failed:
+            self._add("TL-01", Severity.HIGH, "tools/list failed", short(failed, 120), "tools_list_schema")
             return
         obs = self.client.observations[-1]
         if obs.latency_ms > SLOW_MS:
             self._add("PERF-02", Severity.LOW, "Slow tools/list", f"{obs.latency_ms:.0f} ms", "rate_limits_timeouts")
-        tools = result.get("tools") or []
         self.res.tools = tools
         if "tools" not in caps:
             self._add("CAP-01", Severity.LOW, "tools/list works but capabilities.tools is not declared", f"{len(tools)} tools returned", "capability_consistency",
@@ -221,7 +296,6 @@ class PublicBattery:
         names: dict[str, int] = {}
         for i, t in enumerate(tools):
             name = t.get("name")
-            label = name or f"<tool #{i}>"
             if not name or not isinstance(name, str):
                 self._add(f"TL-07.{i}", Severity.HIGH, "Tool without a name", f"index={i}", "docs_naming")
                 continue
@@ -234,7 +308,7 @@ class PublicBattery:
                 self._add(f"TL-05.{name}", Severity.MEDIUM, "Tool has no description", f"tool={name}", "description_behaviour",
                           "Agents choose tools by description; an empty one is unusable or gets guessed.")
             elif len(str(desc).strip()) < 15:
-                self._add(f"TL-05b.{name}", Severity.LOW, "Tool description is too short to be actionable", f"tool={name} desc={str(desc)[:40]!r}", "description_behaviour")
+                self._add(f"TL-05b.{name}", Severity.LOW, "Tool description is too short to be actionable", f"tool={name} desc={short(desc, 40)!r}", "description_behaviour")
             schema = t.get("inputSchema")
             if schema is None:
                 self._add(f"TL-03.{name}", Severity.HIGH, "Tool has no inputSchema", f"tool={name}", "tools_list_schema",
@@ -248,24 +322,38 @@ class PublicBattery:
                     for pname, pdef in schema["properties"].items():
                         if isinstance(pdef, dict) and not pdef.get("description") and pdef.get("type") not in ("boolean",):
                             self._add(f"TL-08.{name}.{pname}", Severity.INFO, "Parameter without a description", f"tool={name} param={pname}", "description_behaviour")
-                    req = schema.get("required") or []
-                    unknown = [r for r in req if r not in schema["properties"]]
+                    unknown = [r for r in names_in(schema.get("required")) if r not in schema["properties"]]
                     if unknown:
                         self._add(f"TL-09.{name}", Severity.MEDIUM, "required lists parameters not in properties", f"tool={name} missing={unknown}", "tools_list_schema")
             if (out := t.get("outputSchema")) is not None:
                 self._validate_schema(name, out, "outputSchema")
-            ann = t.get("annotations") or {}
+            ann = annotations_of(t)
             if ann.get("destructiveHint") and ann.get("readOnlyHint"):
                 self._add(f"TL-10.{name}", Severity.LOW, "Contradictory annotations (readOnlyHint and destructiveHint)", f"tool={name}", "description_behaviour")
         dups = [n for n, c in names.items() if c > 1]
         if dups:
             self._add("TL-06", Severity.HIGH, "Duplicate tool names", f"{dups}", "docs_naming", "Clients key tools by name; duplicates are undefined behaviour.")
-        mutating = [t.get("name") for t in tools if (t.get("annotations") or {}).get("readOnlyHint") is False or (t.get("annotations") or {}).get("destructiveHint")]
+        mutating = [t.get("name") for t in tools if _changes_things(t)]
         unannotated = [t.get("name") for t in tools if not t.get("annotations")]
-        if unannotated:
-            self._add("TL-11", Severity.INFO, "Tools without annotations (readOnlyHint/destructiveHint)", f"{len(unannotated)}/{len(tools)} tools", "description_behaviour",
-                      "Annotations let agent hosts ask for confirmation before destructive calls.")
+        self._directory_readiness([t for t in tools if isinstance(t.get("name"), str) and t["name"]])
         self.res.observations.append({"tools": len(tools), "mutating_annotated": len(mutating), "unannotated": len(unannotated)})
+
+    def _directory_readiness(self, tools: list[dict[str, Any]]) -> None:
+        """Labels that connector directories and agent apps read. Optional in the MCP spec, so always INFO:
+        they never fail a scan and never carry a price."""
+        def gap(fid: str, title: str, names: list[str], detail: str) -> None:
+            if names:
+                shown = ", ".join(n[:40] for n in names[:3]) + (" and more" if len(names) > 3 else "")
+                self._add(fid, Severity.INFO, title, f"{len(names)} of {len(tools)} tools: {shown}", "directory_readiness", detail)
+
+        self._check("directory_readiness")
+        ann = {t["name"]: annotations_of(t) for t in tools}
+        gap("DIR-01", "Tools without a display title", [t["name"] for t in tools if not (t.get("title") or ann[t["name"]].get("title"))],
+            "Agent apps show the title when they ask a person to approve a call, and Anthropic's published review criteria for its connector directory ask for one on every tool.")
+        gap("DIR-02", "Tools not marked read-only or destructive", [t["name"] for t in tools if not {"readOnlyHint", "destructiveHint"} & set(ann[t["name"]])],
+            "Agent apps use these labels to decide when to ask a person first, and Anthropic's published review criteria for its connector directory ask for them on every tool.")
+        gap("DIR-03", "Tool names longer than 64 characters", [t["name"] for t in tools if len(t["name"]) > 64],
+            "Some agent apps reject longer names, and Anthropic's published review criteria for its connector directory set 64 characters as the limit.")
 
     def _validate_schema(self, tool: str, schema: Any, which: str) -> None:
         if not isinstance(schema, dict):
@@ -275,7 +363,7 @@ class PublicBattery:
         try:
             cls.check_schema(schema)
         except jsonschema.SchemaError as e:
-            self._add(f"TL-03.{tool}.{which}", Severity.HIGH, f"{which} is not a valid JSON Schema", f"tool={tool}: {e.message[:100]}", "tools_list_schema",
+            self._add(f"TL-03.{tool}.{which}", Severity.HIGH, f"{which} is not a valid JSON Schema", f"tool={tool}: {short(e.message, 100)}", "tools_list_schema",
                       "Strict clients (and most typed SDK generators) reject the tool outright.")
 
     def check_resources_prompts(self) -> None:
@@ -285,14 +373,13 @@ class PublicBattery:
         caps = self.res.capabilities
         for method, cap, attr in (("resources/list", "resources", "resources_count"), ("prompts/list", "prompts", "prompts_count")):
             try:
-                r = self.client.request(method) or {}
-                items = r.get(cap) or []
+                items = self._list_all(method, cap)
                 setattr(self.res, attr, len(items))
                 if cap not in caps and items:
                     self._add(f"CAP-02.{cap}", Severity.LOW, f"{method} returns items but capabilities.{cap} is not declared", f"{len(items)} {cap}", "capability_consistency")
             except McpError as e:
                 if cap in caps and e.code != -32601:
-                    self._add(f"RP-01.{cap}", Severity.MEDIUM, f"{method} declared but fails", f"code={e.code} {e.message[:80]}", "capability_consistency")
+                    self._add(f"RP-01.{cap}", Severity.MEDIUM, f"{method} declared but fails", f"code={e.code} {short(e.message, 80)}", "capability_consistency")
                 elif cap in caps and e.code == -32601:
                     self._add(f"CAP-03.{cap}", Severity.MEDIUM, f"capabilities.{cap} declared but {method} is not implemented", "-32601 Method not found", "capability_consistency")
                 self._error_hygiene(e)
@@ -322,13 +409,13 @@ class PublicBattery:
             try:
                 meta = prm.json()
                 if "authorization_servers" not in meta:
-                    self._add("AUTH-03", Severity.LOW, "Protected-resource metadata lacks authorization_servers", str(list(meta))[:100], "auth")
+                    self._add("AUTH-03", Severity.LOW, "Protected-resource metadata lacks authorization_servers", short(list(meta), 100), "auth")
                 self.res.observations.append({"oauth_protected_resource": True})
             except ValueError:
                 self._add("AUTH-04", Severity.LOW, "/.well-known/oauth-protected-resource is not JSON", prm.headers.get("content-type", ""), "auth")
-        elif self.res.transport == "streamable-http" and self.res.tools:
+        elif self.res.transport == "streamable-http" and self.res.tools and not self.credentials:
             # Reachable without auth AND exposes tools: state it plainly, severity depends on annotations.
-            mutating = [t for t in self.res.tools if (t.get("annotations") or {}).get("readOnlyHint") is False or (t.get("annotations") or {}).get("destructiveHint")]
+            mutating = [t for t in self.res.tools if _changes_things(t)]
             sev = Severity.MEDIUM if mutating else Severity.INFO
             self._add("AUTH-05", sev, "Server is reachable without authentication", f"{len(self.res.tools)} tools listed anonymously; {len(mutating)} annotated as mutating", "auth",
                       "Fine for a public read-only server; not fine if any tool changes state or costs money.")
@@ -361,15 +448,24 @@ class PublicBattery:
 
     # ---------- run ----------
 
+    def _run_checks(self) -> None:
+        self.check_tls()
+        inside = self.check_handshake()
+        if inside:
+            self.check_tools()
+            inside = not self.res.incomplete
+        if inside:
+            self.check_resources_prompts()
+            self.check_deep()
+        else:
+            self.res.not_tested.append("Tools, resources and prompts, and whether the declared capabilities are real (we did not get that far)")
+        self.check_docs_and_auth_metadata()
+        self.check_secrets_in_responses()
+        self.check_rate_limit_headers()
+
     def run(self) -> ScanResult:
         try:
-            self.check_tls()
-            if self.check_handshake():
-                self.check_tools()
-                self.check_resources_prompts()
-            self.check_docs_and_auth_metadata()
-            self.check_secrets_in_responses()
-            self.check_rate_limit_headers()
+            self._run_checks()
         finally:
             self.client.close()
         self._price_findings()
@@ -380,5 +476,5 @@ class PublicBattery:
         )
         self.res.audit_summary = self.audit.summary()
         self.res.audit_digest = self.res.audit_summary["digest"]
-        self.res.finished_at = datetime.now(timezone.utc).isoformat()
+        self.res.finished_at = datetime.now(UTC).isoformat()
         return self.res

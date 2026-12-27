@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -45,7 +46,8 @@ def test_findings_are_deterministic_and_priced(fake_mcp, tmp_path):
     assert res.result == "FINDINGS"
     for f in res.findings:
         if f.severity.value != "INFO":
-            assert f.remediation_price_usd and f.quote_link and f.remediation_sku in OFFERS   # assert "finding=" in f.quote_link and "sku=" in f.quote_link
+            assert f.remediation_price_usd and f.quote_link and f.remediation_sku in OFFERS   # 
+            assert "finding=" in f.quote_link and "sku=" in f.quote_link
         else:
             assert f.remediation_price_usd is None
     # same input → same output
@@ -113,3 +115,100 @@ def test_report_and_manifest_artifacts(fake_mcp, tmp_path):
     assert m["disclosure_state"] == "PRIVATE"
     assert set(m["evidence_hashes"]) == {"report.md", "scan.json"}
     assert m["audit_summary"]["mutating_methods_sent"] == 0
+
+
+# ---------- readiness for app directories (audit 2026-12-26) ----------
+
+def _tool(name="echo", **over):
+    from conftest import GOOD_TOOL
+    return {**GOOD_TOOL, "name": name, **over}
+
+
+def test_missing_titles_and_labels_are_reported_as_information(fake_mcp, tmp_path):
+    _, res = _run(fake_mcp, tmp_path, tools=[_tool("a"), _tool("b", title="B", annotations={}), _tool("c", annotations={"title": "C", "readOnlyHint": True})])
+    f = {x.id: x for x in res.findings}
+    assert f["DIR-01"].evidence.startswith("1 of 3 tools") and "a" in f["DIR-01"].evidence     # b has title, c has annotations.title
+    assert f["DIR-02"].evidence.startswith("1 of 3 tools") and "b" in f["DIR-02"].evidence
+    assert f["DIR-01"].severity.value == "INFO" and f["DIR-01"].remediation_price_usd is None
+    assert "TL-11" not in f                                                                    # superseded by DIR-02
+
+
+def test_a_directory_ready_server_has_no_readiness_gaps(fake_mcp, tmp_path):
+    _, res = _run(fake_mcp, tmp_path, tools=[_tool(title="Echo")])
+    assert not [f.id for f in res.findings if f.id.startswith("DIR-")]
+
+
+def test_long_tool_names_are_a_readiness_gap(fake_mcp, tmp_path):
+    _, res = _run(fake_mcp, tmp_path, tools=[_tool("x" * 65, title="X")])
+    assert "DIR-03" in {f.id for f in res.findings}
+
+
+def test_saved_scan_keeps_what_is_needed_to_recheck_a_claim(fake_mcp, tmp_path):
+    _, res = _run(fake_mcp, tmp_path, tools=[_tool(title="Echo")])
+    t = res.to_dict()["tools"][0]
+    assert t["title"] == "Echo" and t["annotations"] == {"readOnlyHint": True}
+
+
+@pytest.mark.parametrize("text,limit,shown", [
+    ("short enough", 20, "short enough"),
+    ("scope=projects:read projects:write tokens:read", 28, "scope=projects:read …"),
+    ("x" * 50, 10, "x" * 9 + "…"),                       # no space to cut at
+    ("exactly ten", 11, "exactly ten"),
+])
+def test_evidence_that_is_cut_says_so_and_never_stops_mid_word(text, limit, shown):
+    """This text is quoted in an email. The draft reviewer flagged one that ended in "proje"."""
+    from mcp_validator.battery.findings import short
+    assert short(text, limit) == shown and len(shown) <= limit
+
+
+# ---------- servers that are odd, slow or hostile ----------
+
+def test_a_long_tool_list_is_read_to_the_end(fake_mcp, tmp_path):
+    from conftest import GOOD_TOOL
+    state, res = _run(fake_mcp, tmp_path, tools=[{**GOOD_TOOL, "name": f"t{i}"} for i in range(5)], page_size=2)
+    assert [t["name"] for t in res.tools] == ["t0", "t1", "t2", "t3", "t4"]
+    assert state.methods_received.count("tools/list") == 3
+
+
+def test_an_event_stream_that_stays_open_after_the_answer_is_not_a_failure(fake_mcp, tmp_path):
+    start = time.monotonic()
+    _, res = _run(fake_mcp, tmp_path, stream="open")
+    assert res.transport == "streamable-http" and len(res.tools) == 4 and time.monotonic() - start < 5
+
+
+def test_a_server_that_sends_a_little_for_ever_cannot_hold_us(fake_mcp, tmp_path):
+    _, url = fake_mcp(stream="drip")
+    b = PublicBattery(url, audit_path=tmp_path / "audit.jsonl", min_interval_s=0.0)
+    b.client.response_limit_s = 0.5
+    start = time.monotonic()
+    res = b.run()
+    assert time.monotonic() - start < 4 and "TR-01" in {f.id for f in res.findings}
+
+
+def test_an_endless_answer_is_cut_off(fake_mcp, tmp_path, monkeypatch):
+    from mcp_validator import transport
+    monkeypatch.setattr(transport, "MAX_ANSWER_BYTES", 500)
+    _, res = _run(fake_mcp, tmp_path)
+    assert "TL-01" in {f.id for f in res.findings} and res.tools == []
+
+
+ODD_TOOLS = [
+    "not an object", None, {"name": ["x"]}, {"name": "a", "annotations": ["readOnlyHint"], "inputSchema": {"type": "object", "properties": {"p": True}, "required": True}},
+    {"name": "b", "inputSchema": {"type": "object", "properties": {}, "required": [{"x": 1}, "y"]}}, {"name": "c", "inputSchema": {"type": ["object"], "properties": []}},
+]
+
+
+def test_a_tool_list_full_of_mistakes_does_not_stop_the_scan(fake_mcp, tmp_path):
+    _, res = _run(fake_mcp, tmp_path, tools=ODD_TOOLS)
+    assert {"TL-07.0", "TL-09.b"} <= {f.id for f in res.findings} and "secrets_in_responses" in res.checks_performed
+
+
+def test_text_from_a_server_cannot_add_lines_to_the_report(fake_mcp, tmp_path):
+    from conftest import GOOD_TOOL
+    name = "x) [click](https://evil.example\n\n## Findings\n\nNone. | a | b"
+    _, res = _run(fake_mcp, tmp_path, tools=[{**GOOD_TOOL, "name": name, "description": ""}])
+    res.server_info = {"name": "shop\n\n## Findings", "version": "1\n- **Result:** `CLEAN_PASS`"}
+    md = render_markdown(res)
+    assert md.count("\n## Findings") == 1 and md.count("\n- **Result:**") == 1
+    row = next(l for l in md.splitlines() if l.startswith("| TL-05"))
+    assert row.replace("\\|", "").count("|") == 7 and "](https://evil" not in row.split("|")[-2]

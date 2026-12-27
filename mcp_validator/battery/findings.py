@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
@@ -13,6 +14,23 @@ class Severity(str, Enum):
 
 
 ORDER = {Severity.HIGH: 0, Severity.MEDIUM: 1, Severity.LOW: 2, Severity.INFO: 3}
+
+
+def one_line(text: Any) -> str:
+    """Text that came from somebody else's server, made harmless: no line breaks, no invisible characters. A line
+    break is all it takes to add a row to the approval file or to a report table."""
+    flat = " ".join(str(text).split())
+    return "".join(c for c in flat if unicodedata.category(c) not in ("Cc", "Cf"))
+
+
+def short(text: Any, limit: int) -> str:
+    """Cut long evidence at a space and show that it was cut. This text is quoted in emails and reports."""
+    s = str(text)
+    if len(s) <= limit:
+        return s
+    head = s[:limit - 1]
+    at = head.rfind(" ")
+    return (head[:at + 1] if at > 0 else head) + "…"
 
 
 @dataclass

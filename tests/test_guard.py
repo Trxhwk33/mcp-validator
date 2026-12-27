@@ -49,7 +49,7 @@ def test_public_allowlist_is_read_only_and_closed():
     assert "tools/call" not in PUBLIC_ALLOWLIST
     assert "resources/read" not in PUBLIC_ALLOWLIST
     assert "prompts/get" not in PUBLIC_ALLOWLIST
-    assert {"initialize", "ping", "tools/list", "resources/list", "prompts/list"} <= PUBLIC_ALLOWLIST
+    assert {"initialize", "server/discover", "ping", "tools/list", "resources/list", "prompts/list"} <= PUBLIC_ALLOWLIST
     assert PUBLIC_ALLOWLIST.isdisjoint(AUTHORIZED_ONLY_METHODS)
 
 
@@ -163,3 +163,45 @@ def test_audit_log_summary_proves_zero_mutating_calls(tmp_path):
     assert s["allowed"] == 2 and s["refused"] == 1
     assert s["mutating_methods_sent"] == 0
     assert set(s["methods_sent"]) == {"initialize", "tools/list"}
+
+
+# ---------- tightened 2026-12-26, before the paid audit could call anything ----------
+
+def _authorized_guard(tmp_path, keys, **over):
+    priv, pub = keys
+    scope = verify_scope(sign_scope(_scope(**over), priv.read_bytes()), pub.read_bytes())
+    return Guard(Mode.AUTHORIZED, audit=AuditLog(tmp_path / "g.jsonl"), target="https://mcp.example.test/mcp", scope=scope)
+
+
+def test_a_scope_that_names_no_tools_permits_no_tool(tmp_path, keys):
+    """Until 2026-12-26 an empty list meant 'every tool', so a forgotten field gave full permission."""
+    g = _authorized_guard(tmp_path, keys, permitted_tools=[])
+    with pytest.raises(MutatingCallRefused, match="tool"):
+        g.check("tools/call", {"name": "delete_everything"})
+    with pytest.raises(MutatingCallRefused, match="tool"):
+        g.check("tools/call", {})
+
+
+def test_malformed_requests_are_never_sent_by_a_public_scan(tmp_path):
+    g = Guard(Mode.PUBLIC, audit=AuditLog(tmp_path / "p.jsonl"), target="https://mcp.example.test/mcp")
+    with pytest.raises(MutatingCallRefused):
+        g.check_raw("not JSON")
+    assert AuditLog(tmp_path / "p.jsonl").summary()["refused"] == 1
+
+
+def test_malformed_requests_need_the_scope_to_say_so(tmp_path, keys):
+    with pytest.raises(MutatingCallRefused, match="method"):
+        _authorized_guard(tmp_path, keys).check_raw("not JSON")
+    g = _authorized_guard(tmp_path, keys, permitted_methods=["tools/call", "raw/malformed"])
+    g.check_raw("not JSON")
+    row = json.loads((tmp_path / "g.jsonl").read_text().splitlines()[-1])
+    assert row["method"] == "raw/malformed" and row["name"] == "not JSON" and row["decision"] == "ALLOWED"
+
+
+def test_a_closed_window_stops_an_audit_that_is_already_running(tmp_path, keys, monkeypatch):
+    g = _authorized_guard(tmp_path, keys)
+    g.check("tools/call", {"name": "echo"})
+    monkeypatch.setattr(Scope, "in_window", lambda self, now=None: False)
+    for attempt in (lambda: g.check("tools/call", {"name": "echo"}), lambda: g.check("tools/list"), lambda: g.check_raw("x")):
+        with pytest.raises(MutatingCallRefused, match="window"):
+            attempt()

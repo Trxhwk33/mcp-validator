@@ -62,8 +62,10 @@ def sign_scope(scope: Mapping[str, Any], private_pem: bytes) -> dict[str, Any]:
     return {"format": SCOPE_FORMAT, "scope": body, "signature": base64.b64encode(sig).decode("ascii")}
 
 
-def _host(url: str) -> str:
-    return urlsplit(url).netloc.lower()
+def _address(url: str) -> tuple[str, str, int | None, str, str]:
+    p = urlsplit(url.strip())
+    scheme = p.scheme.lower()
+    return scheme, (p.hostname or "").lower(), p.port or {"https": 443, "http": 80}.get(scheme), p.path.rstrip("/"), p.query
 
 
 @dataclass(frozen=True)
@@ -84,8 +86,8 @@ class Scope:
         return self.window_start <= now <= self.window_end
 
     def covers_target(self, url: str) -> bool:
-        h = _host(url)
-        return any(_host(t) == h for t in self.targets)
+        """The whole address must match. On shared hosting the next path belongs to somebody else."""
+        return any(_address(t) == _address(url) for t in self.targets)
 
 
 def _parse_dt(s: str) -> datetime:

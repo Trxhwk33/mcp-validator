@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -29,12 +30,14 @@ MUTATING_TOOL = {
 
 
 class FakeMcp:
-    def __init__(self, *, tools=None, leak_secret=False, capabilities=None, require_auth=False, sse=False):
+    def __init__(self, *, tools=None, leak_secret=False, capabilities=None, require_auth=False, sse=False, page_size=0, stream=""):
         self.tools = tools if tools is not None else [GOOD_TOOL, BAD_SCHEMA_TOOL, NO_DESC_TOOL, MUTATING_TOOL]
         self.leak_secret = leak_secret
         self.capabilities = capabilities if capabilities is not None else {"tools": {}, "resources": {}}
         self.require_auth = require_auth
         self.sse = sse
+        self.page_size = page_size      # 0 = the whole tool list at once
+        self.stream = stream            # "open" = answers, then keeps the connection; "drip" = only ever sends pings
         self.methods_received: list[str] = []
         self.paths_received: list[str] = []
         self.calls_made: list[dict] = []
@@ -83,7 +86,9 @@ def make_handler(state: FakeMcp):
                 resp = {"jsonrpc": "2.0", "id": rid, "result": result}
                 return self._reply(resp, {"Mcp-Session-Id": "sess-123"})
             if method == "tools/list":
-                return self._reply({"jsonrpc": "2.0", "id": rid, "result": {"tools": state.tools}})
+                at, size = int((msg.get("params") or {}).get("cursor") or 0), state.page_size or len(state.tools) or 1
+                more = {"nextCursor": str(at + size)} if at + size < len(state.tools) else {}
+                return self._reply({"jsonrpc": "2.0", "id": rid, "result": {"tools": state.tools[at:at + size], **more}})
             if method == "resources/list":
                 return self._reply({"jsonrpc": "2.0", "id": rid, "result": {"resources": []}})
             if method == "prompts/list":
@@ -96,7 +101,23 @@ def make_handler(state: FakeMcp):
                 return self._reply({"jsonrpc": "2.0", "id": rid, "result": {}})
             return self._reply({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method} at /home/deploy/app/server.py"}})
 
+        def _keep_open(self, first: bytes):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                self.wfile.write(first)
+                for _ in range(100):        # 10 s, far longer than the test allows
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
         def _reply(self, obj, extra=None):
+            if state.stream:
+                self.close_connection = True
+                return self._keep_open(f"event: message\ndata: {json.dumps(obj)}\n\n".encode() if state.stream == "open" else b"")
             if state.sse:
                 body = f"event: message\ndata: {json.dumps(obj)}\n\n".encode()
                 return self._send(200, body, "text/event-stream", extra)
@@ -113,7 +134,7 @@ def fake_mcp():
     def _start(**kw):
         state = FakeMcp(**kw)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         servers.append(srv)
         return state, f"http://127.0.0.1:{srv.server_address[1]}/mcp"

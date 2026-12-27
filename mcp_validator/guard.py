@@ -5,7 +5,7 @@ AUTHORIZED_BATTERY may additionally send the methods a *verified, signed* Scope 
 scope's targets, within its window. There is no third mode and no override flag.
 
 Every decision — allowed or refused — is appended to a hash-chained JSONL audit log so the
-"zero mutating calls" claim in is provable from the log alone.
+"zero mutating calls" claim is provable from the log alone.
 """
 from __future__ import annotations
 
@@ -18,11 +18,12 @@ from typing import Any, Mapping
 
 from .scope import Scope, ScopeInvalid
 
-# Read-only discovery methods. Closed set; adding to it is a code change reviewed against .
+# Read-only discovery methods. Closed set; adding to it is a reviewed code change.
 PUBLIC_ALLOWLIST: frozenset[str] = frozenset(
     {
         "initialize",
         "notifications/initialized",
+        "server/discover",          # MCP 2026-07-28: asks which versions the server speaks, instead of the handshake
         "ping",
         "tools/list",
         "resources/list",
@@ -44,6 +45,9 @@ AUTHORIZED_ONLY_METHODS: frozenset[str] = frozenset(
         "logging/setLevel",
     }
 )
+
+
+RAW_METHOD = "raw/malformed"   # stands in for a request that is broken on purpose
 
 
 class Mode(str, Enum):
@@ -148,6 +152,31 @@ class Guard:
             fields["scope_version"] = self.scope.scope_version
         self.audit.append(**fields)
 
+    def _scope_in_force(self, method: str, params: Mapping[str, Any] | None) -> Scope:
+        """The scope, once the target and the time window have been checked for this very request."""
+        scope = self.scope
+        assert scope is not None
+        if not scope.covers_target(self.target):
+            self._log(method, params, "REFUSED", "target not in scope")
+            raise MutatingCallRefused(f"target {self.target!r} is not in scope {scope.engagement_id}")
+        if not scope.in_window():
+            self._log(method, params, "REFUSED", "outside window")
+            raise MutatingCallRefused(f"scope {scope.engagement_id} window is closed")
+        return scope
+
+    def check_raw(self, label: str) -> None:
+        """Permission to send a deliberately malformed request. It has no method name to check, so the scope
+        must permit RAW_METHOD explicitly. A public scan can never send one."""
+        params = {"name": label}
+        if self.mode is Mode.PUBLIC:
+            self._log(RAW_METHOD, params, "REFUSED", "not in PUBLIC allowlist")
+            raise MutatingCallRefused("PUBLIC_DISCOVERY_SCAN refuses to send malformed requests")
+        scope = self._scope_in_force(RAW_METHOD, params)
+        if RAW_METHOD not in scope.permitted_methods:
+            self._log(RAW_METHOD, params, "REFUSED", "method not permitted by scope")
+            raise MutatingCallRefused(f"method {RAW_METHOD!r} not permitted by scope {scope.engagement_id}")
+        self._log(RAW_METHOD, params, "ALLOWED", "permitted by signed scope")
+
     def check(self, method: str, params: Mapping[str, Any] | None = None) -> None:
         """Raise MutatingCallRefused unless `method` (with `params`) is permitted right now."""
         if self.mode is Mode.PUBLIC:
@@ -157,14 +186,7 @@ class Guard:
             self._log(method, params, "REFUSED", "not in PUBLIC allowlist")
             raise MutatingCallRefused(f"PUBLIC_DISCOVERY_SCAN refuses method {method!r}")
 
-        scope = self.scope
-        assert scope is not None
-        if not scope.covers_target(self.target):
-            self._log(method, params, "REFUSED", "target not in scope")
-            raise MutatingCallRefused(f"target {self.target!r} is not in scope {scope.engagement_id}")
-        if not scope.in_window():
-            self._log(method, params, "REFUSED", "outside window")
-            raise MutatingCallRefused(f"scope {scope.engagement_id} window is closed")
+        scope = self._scope_in_force(method, params)
         if method in PUBLIC_ALLOWLIST:
             self._log(method, params, "ALLOWED", "public allowlist under scope")
             return
@@ -173,7 +195,7 @@ class Guard:
             raise MutatingCallRefused(f"method {method!r} not permitted by scope {scope.engagement_id}")
         if method == "tools/call":
             name = (params or {}).get("name")
-            if scope.permitted_tools and name not in scope.permitted_tools:
+            if name not in scope.permitted_tools:   # an empty list permits nothing
                 self._log(method, params, "REFUSED", "tool not permitted by scope")
                 raise MutatingCallRefused(f"tool {name!r} not permitted by scope {scope.engagement_id}")
         self._log(method, params, "ALLOWED", "permitted by signed scope")
