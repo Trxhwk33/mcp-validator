@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+import httpx
 import jsonschema
 from jsonschema import validators
 
@@ -23,7 +24,7 @@ from ..guard import AuditLog, Guard, Mode
 from ..patterns import find_internal_leaks, find_secrets
 from ..pricebook import remediation_offer_for
 from ..restricted import check_target_audited
-from ..transport import KNOWN_VERSIONS, McpError, McpHttpClient, TransportError, UnknownVersions, as_dict
+from ..transport import KNOWN_VERSIONS, LOGIN_METADATA, McpError, McpHttpClient, TransportError, UnknownVersions, as_dict
 from .findings import Finding, Severity, one_line, short, sort_findings
 
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -99,6 +100,20 @@ class ScanResult:
         }
 
 
+def _json(r: httpx.Response | None) -> Any:
+    try:
+        return r.json() if r is not None else None
+    except ValueError:
+        return None
+
+
+def _login_details(r: httpx.Response | None) -> bool | None:
+    """Does this answer say where to log in? None when it does not tell: no answer, moved, too busy or down."""
+    if r is None or 300 <= r.status_code < 400 or r.status_code == 429 or r.status_code >= 500:
+        return None
+    return r.status_code == 200 and bool(as_dict(_json(r)).get("authorization_servers"))
+
+
 class PublicBattery:
     def __init__(self, url: str, *, audit_path, quote_base: str = "https://secondstone.dev/quote/", timeout_s: float = 20.0, min_interval_s: float = 1.0, verify_tls: bool = True, extra_headers: Mapping[str, str] | None = None):
         self.url = url
@@ -113,6 +128,7 @@ class PublicBattery:
         self.credentials = tuple(extra_headers or ())   # header names only; the values stay inside the HTTP client
         self.client = McpHttpClient(url, self.guard, timeout_s=timeout_s, verify_tls=verify_tls, extra_headers=extra_headers)
         self.client.rate.min_interval = min_interval_s
+        self.challenge: tuple[int | None, str] | None = None      # (status, WWW-Authenticate) when the server asked for a login
         self.res = ScanResult(target=url, started_at=datetime.now(UTC).isoformat())
 
     def _make_guard(self, url: str) -> Guard:
@@ -193,18 +209,6 @@ class PublicBattery:
             msg = str(e)
             if "auth required" in msg:
                 self._login_needed()
-                self._check("auth_discovery")
-                obs = self.client.observations[-1]
-                www = obs.headers.get("www-authenticate")
-                if not www:
-                    self._add("AUTH-01", Severity.MEDIUM, "401/403 without a WWW-Authenticate challenge",
-                              f"HTTP {obs.status}, no WWW-Authenticate header", "auth",
-                              "MCP clients cannot discover how to authenticate (RFC 9728 / MCP authorization spec 2025-06-18).")
-                else:
-                    self.res.observations.append({"www_authenticate": www})
-                    if "resource_metadata" not in www:
-                        self._add("AUTH-02", Severity.LOW, "WWW-Authenticate lacks resource_metadata", short(www, 120), "auth",
-                                  "Per the MCP authorization spec, the challenge should point clients to the protected-resource metadata URL.")
                 return False
             self.res.transport = "unreachable"
             self._add("TR-01", Severity.HIGH, "MCP endpoint did not answer initialize", short(msg, 160), "transport",
@@ -242,6 +246,10 @@ class PublicBattery:
     def _login_needed(self) -> None:
         self.res.transport = "streamable-http (auth required)"
         self.res.incomplete = "the server asks for a login, so its tools were not checked"
+        obs = self.client.observations[-1]
+        self.challenge = (obs.status, obs.headers.get("www-authenticate") or "")
+        if self.challenge[1]:
+            self.res.observations.append({"www_authenticate": self.challenge[1]})
 
     def _list_all(self, method: str, key: str) -> list[Any]:
         """Every page of a list: a server may send a long one in parts, each naming the next."""
@@ -398,27 +406,54 @@ class PublicBattery:
         robots = self.client.http_get("/robots.txt")
         if robots is not None and robots.status_code == 200 and "Disallow: /" in robots.text.replace("\r", ""):
             self.res.observations.append({"robots": "Disallow present — no further doc fetches"})
+            self._check_login(None)
             return
         llms = self.client.http_get("/llms.txt")
         if llms is None or llms.status_code >= 400:
             self._add("DOC-01", Severity.INFO, "No /llms.txt on the origin", f"status={getattr(llms, 'status_code', 'n/a')}", "docs_naming",
                       "Optional, but the cheapest way to tell agents what this server is for and how to authenticate.")
-        prm = self.client.http_get("/.well-known/oauth-protected-resource")
-        self._check("auth_discovery")
-        if prm is not None and prm.status_code == 200:
-            try:
-                meta = prm.json()
-                if "authorization_servers" not in meta:
-                    self._add("AUTH-03", Severity.LOW, "Protected-resource metadata lacks authorization_servers", short(list(meta), 100), "auth")
-                self.res.observations.append({"oauth_protected_resource": True})
-            except ValueError:
-                self._add("AUTH-04", Severity.LOW, "/.well-known/oauth-protected-resource is not JSON", prm.headers.get("content-type", ""), "auth")
+        prm = self.client.http_get(LOGIN_METADATA)
+        found = _login_details(prm)
+        elsewhere = bool(self.challenge and "resource_metadata" in self.challenge[1])       # then clients do not ask the standard address
+        if self.challenge and not elsewhere and not found and (path := urlsplit(self.url).path.rstrip("/")):
+            other = _login_details(self.client.http_get(LOGIN_METADATA + path))
+            found = True if other else None if None in (found, other) else False
+        if self.challenge is None or found is not None:
+            self._check("auth_discovery")
+        self._check_login(found)
+        answer = prm if prm is not None and prm.status_code == 200 else None
+        meta = _json(answer)
+        if answer is not None and meta is not None:
+            if not found and not elsewhere:
+                self._add("AUTH-03", Severity.LOW, "Protected-resource metadata lacks authorization_servers", short(list(as_dict(meta)), 100), "auth")
+            self.res.observations.append({"oauth_protected_resource": True})
+        elif answer is not None and self.challenge:
+            if not found and not elsewhere:
+                self._add("AUTH-04", Severity.LOW, "/.well-known/oauth-protected-resource is not JSON", answer.headers.get("content-type", ""), "auth")
         elif self.res.transport == "streamable-http" and self.res.tools and not self.credentials:
             # Reachable without auth AND exposes tools: state it plainly, severity depends on annotations.
             mutating = [t for t in self.res.tools if _changes_things(t)]
             sev = Severity.MEDIUM if mutating else Severity.INFO
             self._add("AUTH-05", sev, "Server is reachable without authentication", f"{len(self.res.tools)} tools listed anonymously; {len(mutating)} annotated as mutating", "auth",
                       "Fine for a public read-only server; not fine if any tool changes state or costs money.")
+
+    def _check_login(self, found: bool | None) -> None:
+        """Can a client find out how to log in? Since MCP 2025-11-25 one of two places is enough: the header, or the
+        standard address. `found` is about the address; None means that we could not see, and then we claim nothing."""
+        if self.challenge is None:
+            return
+        status, www = self.challenge
+        if not www and found is False:
+            self._add("AUTH-01", Severity.MEDIUM, "401/403 without a WWW-Authenticate challenge", f"HTTP {status}, no WWW-Authenticate header", "auth",
+                      "MCP clients cannot discover how to authenticate: the header is missing, and the standard metadata address does not say it either.")
+        elif not www and status == 401:
+            self._add("AUTH-01", Severity.LOW, "401/403 without a WWW-Authenticate challenge", f"HTTP {status}, no WWW-Authenticate header", "auth",
+                      "HTTP requires this header on every 401. Clients that try MCP's standard metadata address may still find the login.")
+        elif www and "resource_metadata" not in www and found is False:
+            self._add("AUTH-02", Severity.LOW, "WWW-Authenticate lacks resource_metadata", short(www, 120), "auth",
+                      "MCP clients look for the login in this header or at /.well-known/oauth-protected-resource, and neither has it.")
+        if not www or "resource_metadata" in www:       # judged without the standard address
+            self._check("auth_discovery")
 
     def check_secrets_in_responses(self) -> None:
         self._check("secrets_in_responses")

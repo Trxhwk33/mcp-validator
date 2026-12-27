@@ -34,12 +34,14 @@ NAMED_BY = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"
 CLIENT_INFO = {"name": "mcp-validator", "version": __version__}
 
 # Plain-HTTP GETs a PUBLIC scan may make on the target origin: public metadata only.
+# The MCP specification puts the login details at LOGIN_METADATA, or at LOGIN_METADATA + the endpoint's own path.
+LOGIN_METADATA = "/.well-known/oauth-protected-resource"
 PUBLIC_HTTP_PATHS: frozenset[str] = frozenset(
     {
         "/",
         "/robots.txt",
         "/llms.txt",
-        "/.well-known/oauth-protected-resource",
+        LOGIN_METADATA,
         "/.well-known/oauth-authorization-server",
         "/.well-known/openid-configuration",
     }
@@ -204,6 +206,7 @@ class McpHttpClient:
         parts = urlsplit(url)
         self.host = parts.netloc
         self.origin = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        self.public_paths = PUBLIC_HTTP_PATHS | {LOGIN_METADATA + parts.path.rstrip("/")}
         self.session_id: str | None = None
         self.protocol_version: str | None = None
         self.modern = False                 # True: speak MODERN_VERSION
@@ -351,7 +354,7 @@ class McpHttpClient:
 
     def http_get(self, path: str) -> httpx.Response | None:
         """Guarded plain GET on the target origin for public metadata. Logged as method 'http:GET <path>'."""
-        if path not in PUBLIC_HTTP_PATHS:
+        if path not in self.public_paths:
             self.guard.audit.append(mode=self.guard.mode.value, target=self.origin, method=f"http:GET {path}", decision="REFUSED", reason="path not in PUBLIC_HTTP_PATHS")
             raise MutatingCallRefused(f"GET {path} not permitted")
         self.guard.audit.append(mode=self.guard.mode.value, target=self.origin, method=f"http:GET {path}", decision="ALLOWED", reason="public metadata path")
